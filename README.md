@@ -2,7 +2,11 @@ Command-line interface for computing acoustic scene complexity proxy metrics: en
 
 This repository complements the IEEE Open Journal of Signal Processing paper "Spherical Acoustic Spatial Entropy: Predicting Acoustic Scene Complexity in Virtual Environments". The EE and SE implementations match Erik Jorgensen's reference MATLAB code. See "Acoustic Complexity in Real-World Noise and Effects on Speech Perception for Listeners with Normal Hearing and Hearing Loss" (2022) for details.
 
+## Citation
+
 If you use this code in your work, please cite:
+
+Plain text:
 
 ```
 L. Resti, A. Gully, M. McLoughlin, G. Kearney and A. Denisova, "Spherical Acoustic Spatial Entropy: Predicting Acoustic Scene Complexity in Virtual Environments," in IEEE Open Journal of Signal Processing, vol. 7, pp. 144-153, 2026, doi: 10.1109/OJSP.2026.3657297.
