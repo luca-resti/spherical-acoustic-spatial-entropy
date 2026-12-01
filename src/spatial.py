@@ -1,11 +1,29 @@
 """SASE: entropy of source power distribution over a Leopardi equal-area sphere partition."""
 
 import json
+import math
 import numpy as np
 import pandas as pd
-from scipy.stats import entropy
 from pathlib import Path
 from typing import List, Optional
+
+_TWO_PI = 2.0 * np.pi
+_HALF_PI = 0.5 * np.pi
+_DEG2RAD = np.pi / 180.0
+_BOUNDARY_TOL = 1e-9
+
+
+def _shannon_entropy_bits(powers: np.ndarray) -> float:
+    """Shannon entropy in bits of non-negative bin powers without scipy wrapper overhead."""
+    total = float(np.sum(powers))
+    if total <= 0.0:
+        return 0.0
+    nz = powers[powers > 0.0]
+    if nz.size <= 1:
+        return 0.0
+    probs = nz / total
+    probs = probs[probs > 0.0]
+    return float(-np.sum(probs * np.log2(probs)))
 
 
 class LeopardiPartitioner:
@@ -15,7 +33,36 @@ class LeopardiPartitioner:
         if num_bins < 1:
             raise ValueError("num_bins must be >= 1")
         self.num_bins = num_bins
+        self._theta_c = 0.0
+        self._collar_height = 0.0
+        self._n_collars = 0
+        self._regions_in_collar: List[int] = []
+        self._collar_first_bin: List[int] = []
         self.regions = self._generate_partitioning()
+        self._init_lookup_tables()
+
+    def _init_lookup_tables(self) -> None:
+        """Precompute contiguous region bounds and 3D centers for O(1) lookup and vectorized fallback."""
+        n = len(self.regions)
+        self._colat_min = np.empty(n, dtype=np.float64)
+        self._colat_max = np.empty(n, dtype=np.float64)
+        self._az_min = np.empty(n, dtype=np.float64)
+        self._az_max = np.empty(n, dtype=np.float64)
+        for i, r in enumerate(self.regions):
+            self._colat_min[i] = _HALF_PI - r['elevation_max']
+            self._colat_max[i] = _HALF_PI - r['elevation_min']
+            self._az_min[i] = r['azimuth_min']
+            self._az_max[i] = r['azimuth_max']
+
+        center_az = 0.5 * (self._az_min + self._az_max)
+        center_colat = _HALF_PI - 0.5 * (
+            np.array([r['elevation_min'] for r in self.regions], dtype=np.float64)
+            + np.array([r['elevation_max'] for r in self.regions], dtype=np.float64)
+        )
+        sin_c = np.sin(center_colat)
+        self._cx = sin_c * np.cos(center_az)
+        self._cy = sin_c * np.sin(center_az)
+        self._cz = np.cos(center_colat)
 
     def _generate_partitioning(self) -> List[dict]:
         N = self.num_bins
@@ -37,6 +84,7 @@ class LeopardiPartitioner:
 
         # North polar cap
         theta_c = zones['theta_c']
+        self._theta_c = float(theta_c)
         regions.append({
             'bin_id': region_id,
             'azimuth_min': 0.0,
@@ -49,7 +97,13 @@ class LeopardiPartitioner:
 
         # Collars
         zone_colats = zones['zone_colats']
+        self._regions_in_collar = list(zones['regions_in_collar'])
+        self._n_collars = len(self._regions_in_collar)
+        self._collar_height = (np.pi - 2.0 * theta_c) / self._n_collars if self._n_collars > 0 else 0.0
+        self._collar_first_bin = []
+
         for collar_idx, n_regions in enumerate(zones['regions_in_collar']):
+            self._collar_first_bin.append(region_id)
             theta1 = zone_colats[collar_idx]
             theta2 = zone_colats[collar_idx + 1]
             collar_area = 2 * np.pi * (np.cos(theta1) - np.cos(theta2))
@@ -132,54 +186,63 @@ class LeopardiPartitioner:
 
     def find_bin_for_point(self, azimuth_deg: float, elevation_deg: float) -> int:
         """Bin ID containing (azimuth_deg, elevation_deg). 0=front, 90=right; 0=horizon, 90=zenith."""
-        azimuth_rad = np.mod(np.deg2rad(azimuth_deg), 2 * np.pi)
-        elevation_rad = np.deg2rad(elevation_deg)
-        colatitude = np.pi / 2 - elevation_rad
+        azimuth_rad = (float(azimuth_deg) * _DEG2RAD) % _TWO_PI
+        colatitude = _HALF_PI - float(elevation_deg) * _DEG2RAD
 
-        for region in self.regions:
-            if self._point_in_region(azimuth_rad, colatitude, region):
-                return region['bin_id']
+        N = self.num_bins
+        if -_BOUNDARY_TOL <= azimuth_rad <= _TWO_PI + _BOUNDARY_TOL:
+            # North polar cap (or single-bin sphere)
+            if self._colat_min[0] - _BOUNDARY_TOL <= colatitude <= self._colat_max[0] + _BOUNDARY_TOL:
+                return 0
+
+            if self._n_collars > 0 and self._collar_height > 0.0:
+                c_est = int((colatitude - self._theta_c) / self._collar_height)
+                c_start = 0 if c_est < 1 else (self._n_collars - 1 if c_est - 1 >= self._n_collars else c_est - 1)
+                c_end = self._n_collars if c_est + 2 > self._n_collars else (0 if c_est + 2 < 0 else c_est + 2)
+                for c in range(c_start, c_end):
+                    first_bin = self._collar_first_bin[c]
+                    if self._colat_min[first_bin] - _BOUNDARY_TOL <= colatitude <= self._colat_max[first_bin] + _BOUNDARY_TOL:
+                        n_reg = self._regions_in_collar[c]
+                        j_est = int(azimuth_rad * n_reg / _TWO_PI)
+                        j_start = 0 if j_est < 1 else (n_reg - 1 if j_est - 1 >= n_reg else j_est - 1)
+                        j_end = n_reg if j_est + 2 > n_reg else (0 if j_est + 2 < 0 else j_est + 2)
+                        for j in range(j_start, j_end):
+                            bid = first_bin + j
+                            if self._az_min[bid] - _BOUNDARY_TOL <= azimuth_rad <= self._az_max[bid] + _BOUNDARY_TOL:
+                                return bid
+
+            # South polar cap
+            if N > 1 and self._colat_min[N - 1] - _BOUNDARY_TOL <= colatitude <= self._colat_max[N - 1] + _BOUNDARY_TOL:
+                return N - 1
 
         return self._find_nearest_region(azimuth_rad, colatitude)
 
     def _point_in_region(self, azimuth: float, colatitude: float, region: dict) -> bool:
-        colat_min = np.pi / 2 - region['elevation_max']
-        colat_max = np.pi / 2 - region['elevation_min']
+        colat_min = _HALF_PI - region['elevation_max']
+        colat_max = _HALF_PI - region['elevation_min']
 
-        if not (colat_min - 1e-9 <= colatitude <= colat_max + 1e-9):
+        if not (colat_min - _BOUNDARY_TOL <= colatitude <= colat_max + _BOUNDARY_TOL):
             return False
 
         az_min = region['azimuth_min']
         az_max = region['azimuth_max']
 
         if az_min <= az_max:
-            return az_min - 1e-9 <= azimuth <= az_max + 1e-9
+            return az_min - _BOUNDARY_TOL <= azimuth <= az_max + _BOUNDARY_TOL
         else:
-            return (azimuth >= az_min - 1e-9) or (azimuth <= az_max + 1e-9)
+            return (azimuth >= az_min - _BOUNDARY_TOL) or (azimuth <= az_max + _BOUNDARY_TOL)
 
     def _find_nearest_region(self, azimuth: float, colatitude: float) -> int:
         # fallback for floating-point boundary misses: use chordal 3D distance
-        x = np.sin(colatitude) * np.cos(azimuth)
-        y = np.sin(colatitude) * np.sin(azimuth)
-        z = np.cos(colatitude)
+        sin_c = math.sin(colatitude)
+        x = sin_c * math.cos(azimuth)
+        y = sin_c * math.sin(azimuth)
+        z = math.cos(colatitude)
 
-        min_dist = float('inf')
-        nearest_id = 0
-
-        for region in self.regions:
-            center_az = (region['azimuth_min'] + region['azimuth_max']) / 2
-            center_el = (region['elevation_min'] + region['elevation_max']) / 2
-            center_colat = np.pi / 2 - center_el
-            cx = np.sin(center_colat) * np.cos(center_az)
-            cy = np.sin(center_colat) * np.sin(center_az)
-            cz = np.cos(center_colat)
-
-            dist = (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2
-            if dist < min_dist:
-                min_dist = dist
-                nearest_id = region['bin_id']
-
-        return nearest_id
+        dx = x - self._cx
+        dy = y - self._cy
+        dz = z - self._cz
+        return int(np.argmin(dx * dx + dy * dy + dz * dz))
 
 
 def compute_sase_simple(source_positions: np.ndarray,
@@ -190,19 +253,16 @@ def compute_sase_simple(source_positions: np.ndarray,
     if partitioner is None:
         partitioner = LeopardiPartitioner(num_bins)
 
-    bin_powers = np.zeros(partitioner.num_bins)
+    bin_powers = np.zeros(partitioner.num_bins, dtype=np.float64)
+    find_bin = partitioner.find_bin_for_point
 
     for (azimuth, elevation), power in zip(source_positions, source_powers):
         if power > 0:
-            bin_id = partitioner.find_bin_for_point(azimuth, elevation)
+            bin_id = find_bin(azimuth, elevation)
             bin_powers[bin_id] += power
 
-    total_power = np.sum(bin_powers)
+    return _shannon_entropy_bits(bin_powers)
 
-    if total_power > 0:
-        bin_probs = bin_powers / total_power
-        return float(entropy(bin_probs, base=2))
-    return 0.0
 
 def compute_sase_from_metadata(metadata_path: str, num_bins: int = 64) -> pd.DataFrame:
     """SASE time series from a source-trajectory metadata JSON file. See README for the schema."""
@@ -218,6 +278,8 @@ def compute_sase_from_metadata(metadata_path: str, num_bins: int = 64) -> pd.Dat
         raise ValueError("Metadata is not SASE compliant")
 
     partitioner = LeopardiPartitioner(num_bins)
+    find_bin = partitioner.find_bin_for_point
+    bin_powers = np.zeros(num_bins, dtype=np.float64)
 
     timestamps = []
     sase_values = []
@@ -226,15 +288,18 @@ def compute_sase_from_metadata(metadata_path: str, num_bins: int = 64) -> pd.Dat
         timestamp_ms = entry['timestamp_ms']
         sources = entry.get('sources', [])
 
-        positions = []
-        powers = []
-        for source in sources:
-            power = source.get('dry_power_distance_weighted', 0)
-            if power > 0:
-                positions.append((source.get('azimuth_deg', 0), source.get('elevation_deg', 0)))
-                powers.append(power)
-
-        sase = compute_sase_simple(np.array(positions), np.array(powers), partitioner=partitioner) if positions else 0.0
+        if sources:
+            bin_powers.fill(0.0)
+            has_power = False
+            for source in sources:
+                power = source.get('dry_power_distance_weighted', 0)
+                if power > 0:
+                    bin_id = find_bin(source.get('azimuth_deg', 0), source.get('elevation_deg', 0))
+                    bin_powers[bin_id] += power
+                    has_power = True
+            sase = _shannon_entropy_bits(bin_powers) if has_power else 0.0
+        else:
+            sase = 0.0
 
         timestamps.append(timestamp_ms)
         sase_values.append(sase)
