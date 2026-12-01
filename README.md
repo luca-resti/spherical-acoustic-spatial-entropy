@@ -77,7 +77,7 @@ Metadata file (`--metadata trajectory.json`):
 - `elevation_deg`: 0 = ear level, +90 = zenith.
 - `dry_power_distance_weighted`: non-negative power per source per timestamp.
 
-Channel-based layouts: (`--layout 5.1` or `--layout 7.1`) each loudspeaker is treated as a fixed source at its ITU-R BS.775 position. LFE excluded by default. Use `--channel-order` if your file features custom channel ordering.
+Channel-based layouts: (`--layout 5.1`, `--layout 7.1`, or `--layout foa-ambix` for 4-channel First-Order Ambisonics in Ambix ACN/SN3D format decoded internally to 7.1 using a max-rE decoder). Each loudspeaker is treated as a fixed source at its ITU-R BS.775 position. LFE excluded by default. Use `--channel-order` if your file features custom channel ordering.
 
 When `--metadata` or `--layout` are not given, only EE and SE are computed.
 
@@ -94,7 +94,9 @@ sase input.wav -o results/
 sase input.wav --metadata trajectory.json
 sase input_5.1.wav --layout 5.1
 sase input_7.1.wav --layout 7.1 --channel-order FL,FR,FC,LFE,SL,SR,BL,BR
+sase input_foa.wav --layout foa-ambix
 sase input.wav --window-ms 25 --hop-ms 10 --se-freq-low 20 --se-freq-high 8000
+sase input.wav -ss 10 -t 5
 
 # process every supported audio file in a directory
 sase path/to/audio_files/ --layout 5.1 -o results/

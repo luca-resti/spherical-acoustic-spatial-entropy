@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from src.layouts import LOUDSPEAKER_LAYOUTS, compute_sase_from_layout
+from src.layouts import LOUDSPEAKER_LAYOUTS, SUPPORTED_LAYOUTS, compute_sase_from_layout
 
 
 def test_sase_low_when_energy_in_one_channel():
@@ -59,3 +59,26 @@ def test_sase_layouts_defined():
     assert "7.1" in LOUDSPEAKER_LAYOUTS
     assert len(LOUDSPEAKER_LAYOUTS["5.1"]) == 6
     assert len(LOUDSPEAKER_LAYOUTS["7.1"]) == 8
+    assert "foa-ambix" in SUPPORTED_LAYOUTS
+
+
+def test_sase_layout_shared_bins_matches_scalar():
+    from src.spatial import LeopardiPartitioner, compute_sase_simple
+
+    sr = 48000
+    rng = np.random.default_rng(11)
+    signal = rng.normal(0, 0.5, (sr // 5, 6))
+    df = compute_sase_from_layout(signal, sr, "5.1", 1440, 480, num_bins=4)
+
+    partitioner = LeopardiPartitioner(4)
+    positions = np.array([(az, el) for name, az, el in LOUDSPEAKER_LAYOUTS["5.1"] if name != "LFE"])
+    active_idx = [0, 1, 2, 4, 5]
+    expected = [
+        compute_sase_simple(
+            positions,
+            np.sum(signal[i * 480:i * 480 + 1440, active_idx] ** 2, axis=0),
+            partitioner=partitioner,
+        )
+        for i in range(len(df))
+    ]
+    assert np.allclose(df["sase"].to_numpy(), expected, atol=1e-12)
